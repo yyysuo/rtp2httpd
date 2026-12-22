@@ -12,7 +12,9 @@
 #include "stream.h"
 #include "utils.h"
 #include "vendor/hashmap/hashmap.h"
+#include "wake_pipe.h"
 #include <errno.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,6 +42,9 @@ static volatile sig_atomic_t stop_flag = 0;
 static volatile sig_atomic_t reload_flag = 0;
 
 #define WORKER_MAX_WRITE_BATCH 128
+
+/* Period of the housekeeping tick while there is anything to supervise */
+#define WORKER_TICK_MS 100
 
 /**
  * Hash function for file descriptors
@@ -270,14 +275,47 @@ void worker_close_and_free_connection(connection_t *c) {
 static void term_handler(int signum) {
   (void)signum;
   stop_flag = 1;
+  wake_pipe_notify();
 }
 
 static void sighup_handler(int signum) {
   (void)signum;
   reload_flag = 1;
+  wake_pipe_notify();
 }
 
 void worker_install_sighup_handler(void) { signal(SIGHUP, &sighup_handler); }
+
+/**
+ * How long a worker without connections may sleep: until the next scheduled
+ * M3U/EPG refresh or retry, or indefinitely (-1) when none is scheduled.
+ */
+static int worker_idle_wait_ms(int64_t now) {
+  const m3u_cache_t *m3u_cache = m3u_get_cache();
+  const epg_cache_t *epg_cache = epg_get_cache();
+  int64_t due = INT64_MAX;
+
+  if ((!config.external_m3u_url && !epg_cache->url) || config.external_m3u_update_interval < 0)
+    return -1;
+
+  /* The initial load is staggered by wall-clock uptime; keep ticking for it. */
+  if (config.last_external_m3u_update_time == 0)
+    return WORKER_TICK_MS;
+
+  if (config.external_m3u_update_interval > 0)
+    due = config.last_external_m3u_update_time + (int64_t)config.external_m3u_update_interval * 1000 +
+          (int64_t)worker_id * 1000;
+  if (config.external_m3u_url && m3u_cache->next_retry_time > 0 && m3u_cache->next_retry_time < due)
+    due = m3u_cache->next_retry_time;
+  if (epg_cache->url && epg_cache->next_retry_time > 0 && epg_cache->next_retry_time < due)
+    due = epg_cache->next_retry_time;
+
+  if (due == INT64_MAX)
+    return -1;
+  if (due - now <= WORKER_TICK_MS)
+    return WORKER_TICK_MS;
+  return due - now > INT_MAX ? INT_MAX : (int)(due - now);
+}
 
 int worker_run_event_loop(int *listen_sockets, int num_sockets, int notif_fd) {
   int i;
@@ -310,6 +348,14 @@ int worker_run_event_loop(int *listen_sockets, int num_sockets, int notif_fd) {
     }
   }
 
+  int wake_fd = wake_pipe_open();
+  if (wake_fd < 0 || poller_add(epfd, wake_fd, POLLER_IN) < 0) {
+    logger(LOG_FATAL, "Failed to set up wake pipe: %s", strerror(errno));
+    wake_pipe_close();
+    poller_close(epfd);
+    return -1;
+  }
+
   /* Register signal handlers */
   signal(SIGTERM, &term_handler);
   signal(SIGINT, &term_handler);
@@ -320,9 +366,13 @@ int worker_run_event_loop(int *listen_sockets, int num_sockets, int notif_fd) {
 
   /* Unified event loop: accept + clients + stream fds */
   int64_t last_tick = get_time_ms();
+  int wait_ms = WORKER_TICK_MS;
 
   while (!stop_flag) {
-    int timeout_ms = write_head ? 0 : mcast_worker_timeout(get_time_ms(), 100);
+    int timeout_ms = write_head ? 0 : mcast_worker_timeout(get_time_ms(), wait_ms);
+    /* Any wakeup re-arms the tick; only a tick that finds the worker idle may
+     * extend the next wait. */
+    wait_ms = WORKER_TICK_MS;
     int n = poller_wait(epfd, events, (int)(sizeof(events) / sizeof(events[0])), timeout_ms);
     if (n < 0) {
       if (errno == EINTR)
@@ -552,13 +602,18 @@ int worker_run_event_loop(int *listen_sockets, int num_sockets, int notif_fd) {
             continue; /* Skip further processing for this connection */
           }
         }
+      } else if (fd_ready == wake_fd) {
+        wake_pipe_drain();
       }
     }
 
     mcast_worker_receive(now);
 
     /* 2) Periodic tick: update streams and SSE heartbeats */
-    if (now - last_tick >= 100) {
+    if (now - last_tick >= WORKER_TICK_MS) {
+      /* Connections closed after this point still need one more tick, which
+       * reclaims the buffers they released. */
+      int idle = conn_head == NULL;
       last_tick = now;
       /* Reclaim idle segments after transient startup/buffering bursts, even
        * when long-lived streaming clients remain connected. */
@@ -682,6 +737,11 @@ int worker_run_event_loop(int *listen_sockets, int num_sockets, int notif_fd) {
           }
         }
       }
+
+      /* A reload requested after the check above may have had its wakeup drained
+       * together with the previous one, so do not sleep on it. */
+      if (idle && !reload_flag)
+        wait_ms = worker_idle_wait_ms(now);
     }
     worker_drain_writes();
   }
@@ -701,6 +761,7 @@ int worker_run_event_loop(int *listen_sockets, int num_sockets, int notif_fd) {
   }
 
   /* Close poller and listeners */
+  wake_pipe_close();
   poller_close(epfd);
   for (i = 0; i < num_sockets; i++)
     close(listen_sockets[i]);

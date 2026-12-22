@@ -11,9 +11,11 @@
 #include "status.h"
 #include "unix_socket.h"
 #include "utils.h"
+#include "wake_pipe.h"
 #include "worker.h"
 #include <errno.h>
 #include <netdb.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,6 +29,10 @@
 /* Restart rate limiting constants */
 #define RESTART_WINDOW_SEC 5     /* Time window for restart counting */
 #define MAX_RESTARTS_IN_WINDOW 3 /* Max restarts allowed in window */
+
+/* Polling period while a restart is pending, and minimum spacing between log
+ * drains so that verbose logging is still handled in batches */
+#define SUPERVISOR_TICK_MS 100
 
 /* Worker process information */
 typedef struct {
@@ -49,6 +55,7 @@ static volatile sig_atomic_t supervisor_restart_workers_flag = 0;
 static void supervisor_signal_handler(int signum);
 static void supervisor_sighup_handler(int signum);
 static void supervisor_sigusr1_handler(int signum);
+static void supervisor_sigchld_handler(int signum);
 static int spawn_worker(int worker_idx);
 static void restore_reload_snapshot(config_t *old_config, service_t **old_services, bindaddr_t **old_bind_addresses,
                                     m3u_cache_t *old_m3u_cache, epg_cache_t *old_epg_cache);
@@ -61,6 +68,7 @@ static void free_reload_snapshot(config_t *old_config, service_t *old_services, 
 static void supervisor_signal_handler(int signum) {
   (void)signum;
   supervisor_stop_flag = 1;
+  wake_pipe_notify();
 }
 
 /**
@@ -69,6 +77,7 @@ static void supervisor_signal_handler(int signum) {
 static void supervisor_sighup_handler(int signum) {
   (void)signum;
   supervisor_reload_flag = 1;
+  wake_pipe_notify();
 }
 
 /**
@@ -77,12 +86,22 @@ static void supervisor_sighup_handler(int signum) {
 static void supervisor_sigusr1_handler(int signum) {
   (void)signum;
   supervisor_restart_workers_flag = 1;
+  wake_pipe_notify();
+}
+
+/**
+ * Signal handler for SIGCHLD (a worker exited; the main loop reaps it)
+ */
+static void supervisor_sigchld_handler(int signum) {
+  (void)signum;
+  wake_pipe_notify();
 }
 
 static void supervisor_install_signal_handlers(void) {
   struct sigaction sa;
   struct sigaction sa_hup;
   struct sigaction sa_usr1;
+  struct sigaction sa_chld;
 
   memset(&sa, 0, sizeof(sa));
   sa.sa_handler = supervisor_signal_handler;
@@ -103,8 +122,13 @@ static void supervisor_install_signal_handlers(void) {
   sa_usr1.sa_flags = 0;
   sigaction(SIGUSR1, &sa_usr1, NULL);
 
-  /* We use waitpid() to collect children. */
-  signal(SIGCHLD, SIG_DFL);
+  /* The handler only wakes the main loop, which collects children with
+   * waitpid(). */
+  memset(&sa_chld, 0, sizeof(sa_chld));
+  sa_chld.sa_handler = supervisor_sigchld_handler;
+  sigemptyset(&sa_chld.sa_mask);
+  sa_chld.sa_flags = SA_RESTART | SA_NOCLDSTOP;
+  sigaction(SIGCHLD, &sa_chld, NULL);
 }
 
 static void worker_restore_default_signal_handlers(void) {
@@ -112,6 +136,7 @@ static void worker_restore_default_signal_handlers(void) {
   signal(SIGINT, SIG_DFL);
   signal(SIGHUP, SIG_DFL);
   signal(SIGUSR1, SIG_DFL);
+  signal(SIGCHLD, SIG_DFL);
 }
 
 /**
@@ -180,6 +205,7 @@ static int spawn_worker(int worker_idx) {
     /* Child process: become a worker */
 
     worker_restore_default_signal_handlers();
+    wake_pipe_close();
     worker_install_sighup_handler();
     if (sigprocmask(SIG_SETMASK, &previous_mask, NULL) < 0)
       _exit(EXIT_FAILURE);
@@ -288,8 +314,41 @@ static void free_reload_snapshot(config_t *old_config, service_t *old_services, 
   epg_cache_snapshot_free(old_epg_cache);
 }
 
+/**
+ * Block until there is something to do: a signal (including a worker exit) or
+ * a worker log/control datagram.
+ * @param wake_fd Read end of the wake pipe
+ * @param logs_active 1 if the current iteration drained worker logs
+ */
+static void supervisor_wait(int wake_fd, int logs_active) {
+  struct pollfd fds[3];
+  int event_fds[2];
+  int timeout_ms = -1;
+
+  status_supervisor_get_event_fds(event_fds);
+  fds[0].fd = wake_fd;
+  fds[1].fd = event_fds[0];
+  fds[2].fd = event_fds[1];
+  for (int i = 0; i < 3; i++) {
+    fds[i].events = POLLIN;
+    fds[i].revents = 0;
+  }
+
+  for (int i = 0; i < desired_workers; i++) {
+    if (workers[i].rate_limited)
+      timeout_ms = SUPERVISOR_TICK_MS;
+  }
+  /* Let a burst of logs accumulate instead of waking up for every message. */
+  if (logs_active)
+    timeout_ms = SUPERVISOR_TICK_MS;
+
+  if (poll(fds, logs_active ? 1 : 3, timeout_ms) > 0 && fds[0].revents)
+    wake_pipe_drain();
+}
+
 int supervisor_run(void) {
   int i;
+  int wake_fd;
 
   desired_workers = config.workers;
 
@@ -310,6 +369,12 @@ int supervisor_run(void) {
     bind_addresses = new_empty_bindaddr();
   }
 
+  wake_fd = wake_pipe_open();
+  if (wake_fd < 0) {
+    logger(LOG_FATAL, "Failed to set up wake pipe: %s", strerror(errno));
+    status_cleanup();
+    return -1;
+  }
   supervisor_install_signal_handlers();
 
   if (unix_socket_listeners_replace(bind_addresses) < 0) {
@@ -336,8 +401,7 @@ int supervisor_run(void) {
   while (!supervisor_stop_flag) {
     int status;
     pid_t pid;
-
-    status_supervisor_drain_logs();
+    int logs_active = status_supervisor_drain_logs();
 
     /* Non-blocking wait for any child */
     while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
@@ -514,10 +578,9 @@ int supervisor_run(void) {
       broadcast_signal_to_workers(SIGTERM, "Received SIGUSR1, restarting workers");
     }
 
-    status_supervisor_drain_logs();
+    logs_active |= status_supervisor_drain_logs();
 
-    /* Sleep before next check */
-    usleep(100000); /* 100ms */
+    supervisor_wait(wake_fd, logs_active);
   }
 
   broadcast_signal_to_workers(SIGTERM, "Received stop signal, shutting down");

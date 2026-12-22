@@ -844,9 +844,14 @@ void status_add_log_entry(enum loglevel level, const char *message) {
   (void)send(log_event_send_fd, &event, sizeof(event), MSG_DONTWAIT);
 }
 
-void status_supervisor_drain_logs(void) {
+void status_supervisor_get_event_fds(int fds[2]) {
+  fds[0] = log_event_recv_fd;
+  fds[1] = control_event_recv_fd;
+}
+
+int status_supervisor_drain_logs(void) {
   if (!status_shared || worker_id != SUPERVISOR_WORKER_ID)
-    return;
+    return 0;
 
   int changed = 0;
   if (log_event_recv_fd >= 0) {
@@ -888,6 +893,7 @@ void status_supervisor_drain_logs(void) {
 
   if (changed)
     status_trigger_event(STATUS_EVENT_SSE_UPDATE);
+  return changed;
 }
 
 /* Removed format_bytes and format_bandwidth - formatting is done in JavaScript

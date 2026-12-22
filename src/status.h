@@ -205,8 +205,15 @@ void status_cleanup(void);
 /* Close supervisor-only status descriptors in a newly forked worker. */
 void status_worker_init(void);
 
-/* Drain worker log/control datagrams in the supervisor. */
-void status_supervisor_drain_logs(void);
+/**
+ * Drain worker log/control datagrams in the supervisor.
+ * @return 1 if any datagram changed the log ring, 0 otherwise
+ */
+int status_supervisor_drain_logs(void);
+
+/* Descriptors that become readable when status_supervisor_drain_logs() has
+ * work to do; -1 entries are unavailable. */
+void status_supervisor_get_event_fds(int fds[2]);
 
 /* Reclaim every client slot owned by a worker confirmed dead by waitpid(). */
 int status_reap_worker(pid_t dead_pid, int worker_index);
