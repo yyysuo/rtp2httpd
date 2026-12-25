@@ -471,9 +471,10 @@ static int stream_init_rtsp_control(stream_context_t *ctx, service_t *service, i
   }
 
   if (service_parse_seek_value(service->seek_param_value, service->seek_begin_offset_seconds,
-                               service->seek_end_offset_seconds, service->user_agent, service->seek_mode,
-                               service->seek_mode_tz_explicit, service->seek_mode_tz_offset_seconds,
-                               service->seek_mode_window_seconds, &seek_parse_result) != 0) {
+                               service->seek_end_offset_seconds, service->user_agent, service->seek_tz_explicit,
+                               service->seek_tz_offset_seconds, service->seek_mode, service->seek_mode_tz_explicit,
+                               service->seek_mode_tz_offset_seconds, service->seek_mode_window_seconds,
+                               &seek_parse_result) != 0) {
     logger(LOG_ERROR, "RTSP: Failed to parse seek parameters");
     return -1;
   }
@@ -552,12 +553,17 @@ int stream_context_init_for_worker(stream_context_t *ctx, connection_t *conn, se
     }
 
     if (service_parse_seek_value(service->seek_param_value, service->seek_begin_offset_seconds,
-                                 service->seek_end_offset_seconds, service->user_agent, service->seek_mode,
-                                 service->seek_mode_tz_explicit, service->seek_mode_tz_offset_seconds,
-                                 service->seek_mode_window_seconds, &seek_parse_result) != 0) {
+                                 service->seek_end_offset_seconds, service->user_agent, service->seek_tz_explicit,
+                                 service->seek_tz_offset_seconds, service->seek_mode, service->seek_mode_tz_explicit,
+                                 service->seek_mode_tz_offset_seconds, service->seek_mode_window_seconds,
+                                 &seek_parse_result) != 0) {
       logger(LOG_ERROR, "HTTP Proxy: Failed to parse seek parameters");
       return -1;
     }
+
+    /* Once this request has settled the seek time zone, times an upstream puts
+     * into a redirect Location are UTC; mark rewritten Locations accordingly. */
+    ctx->http_proxy->seek_tz_resolved = service->seek_tz_explicit || seek_parse_result.tz_applied;
 
     /* Build proxy URL with template substitution or seek param append */
     char proxy_url[2048];
@@ -636,9 +642,12 @@ int stream_context_init_for_worker(stream_context_t *ctx, connection_t *conn, se
         logger(LOG_INFO, "FCC: Using %s FCC protocol",
                ctx->fcc.type == FCC_TYPE_HUAWEI ? "Huawei" : "Telecom/ZTE/Fiberhome");
 
+        /* FCC only speeds up startup; serve plain multicast if it cannot start
+         * (e.g. fcc-listen-port-range exhausted). */
         if (fcc_initialize_and_request(ctx) < 0) {
-          logger(LOG_ERROR, "FCC initialization failed");
-          return -1;
+          logger(LOG_WARN, "FCC: Initialization failed, falling back to multicast");
+          if (fcc_fallback_to_multicast(ctx, "Initialization failed") < 0)
+            return -1;
         }
       } else {
         /* Direct multicast join (also joins FEC multicast if configured) */
@@ -665,7 +674,8 @@ int stream_tick(stream_context_t *ctx, int64_t now) {
   }
 
   /* FCC session tick (timeout checks) */
-  fcc_session_tick(ctx, now);
+  if (fcc_session_tick(ctx, now) < 0)
+    return -1;
 
   /* RTSP session tick (STUN timeout, keepalive, state timeout) */
   if (rtsp_session_tick(ctx->rtsp, now) < 0)
