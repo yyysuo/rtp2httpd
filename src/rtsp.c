@@ -2197,6 +2197,19 @@ int rtsp_handle_tcp_interleaved_data(rtsp_session_t *session, connection_t *conn
   return total_forwarded;
 }
 
+/* The RTP socket also receives datagrams that carry no media: ZTE servers
+ * acknowledge the NAT punch on it even when they have nothing to play, and it
+ * accepts from anyone.  Counting those as media would disarm the first-media
+ * timeout and leave the client waiting forever.  Only runs until the first
+ * media packet; kept out of line so later packets pay nothing for it. */
+static __attribute__((noinline)) int rtsp_datagram_is_media(buffer_ref_t *buf) {
+  uint8_t *payload;
+  int payload_len;
+  int pkt_type = rtp_get_payload(buf->data, (int)buf->data_size, &payload, &payload_len, NULL);
+
+  return pkt_type == 1 || (pkt_type == 0 && stream_payload_is_mpegts(payload, payload_len));
+}
+
 int rtsp_handle_udp_rtp_data(rtsp_session_t *session, connection_t *conn) {
   int total_bytes_written = 0;
 
@@ -2258,7 +2271,7 @@ int rtsp_handle_udp_rtp_data(rtsp_session_t *session, connection_t *conn) {
     }
 
     rtp_buf->data_size = (size_t)bytes_received;
-    if (!session->first_media_received) {
+    if (!session->first_media_received && rtsp_datagram_is_media(rtp_buf)) {
       session->first_media_received = 1;
       logger(LOG_DEBUG, "RTSP: First media packet received (UDP)");
     }

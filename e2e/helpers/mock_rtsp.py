@@ -415,6 +415,11 @@ class MockRTSPServerZTE(_RTSPServerBase):
     onto the media port after that many RTP packets, the way ZTE servers
     acknowledge a punch mid-stream.  It reproduces the stray non-RTP datagram
     that must never reach the client's MPEG-TS output.
+
+    With ``send_media=False`` the server only acknowledges the punch and then
+    holds the session open, the way ZTE servers answer a catch-up request for
+    a programme they no longer keep.  ``encapsulate_rtp=False`` sends bare
+    MPEG-TS datagrams instead of RTP.
     """
 
     def __init__(
@@ -425,6 +430,8 @@ class MockRTSPServerZTE(_RTSPServerBase):
         expected_control_port: int | None = None,
         check_source_port: bool = True,
         echo_probe_after: int | None = None,
+        send_media: bool = True,
+        encapsulate_rtp: bool = True,
     ):
         super().__init__(port)
         self._num_packets = num_packets
@@ -432,6 +439,8 @@ class MockRTSPServerZTE(_RTSPServerBase):
         self._expected_control_port = expected_control_port
         self._check_source_port = check_source_port
         self._echo_probe_after = echo_probe_after
+        self._send_media = send_media
+        self._encapsulate_rtp = encapsulate_rtp
         self._server_rtp_socket: socket.socket | None = None
         self._server_rtcp_socket: socket.socket | None = None
         self._receiver_thread: threading.Thread | None = None
@@ -532,12 +541,18 @@ class MockRTSPServerZTE(_RTSPServerBase):
         seq = 0
         ts = 0
         try:
+            if not self._send_media:
+                for _ in range(3):
+                    self._server_rtp_socket.sendto(probe, destination)
+                self._stop.wait()
+                return
             for index in range(self._num_packets):
                 if self._stop.is_set():
                     break
                 if index == self._echo_probe_after:
                     self._server_rtp_socket.sendto(probe, destination)
-                self._server_rtp_socket.sendto(make_rtp_packet(seq, ts), destination)
+                packet = make_rtp_packet(seq, ts) if self._encapsulate_rtp else TS_NULL_PACKET
+                self._server_rtp_socket.sendto(packet, destination)
                 seq = (seq + 1) & 0xFFFF
                 ts = (ts + 3600) & 0xFFFFFFFF
                 time.sleep(0.001)

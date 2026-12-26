@@ -18,6 +18,7 @@ from helpers import (
     MockRTSPServerNoMedia,
     MockRTSPServerNoTeardownResponse,
     MockRTSPServerSilent,
+    MockRTSPServerZTE,
     R2HProcess,
     find_free_port,
     http_get,
@@ -194,6 +195,70 @@ class TestRTSPFirstMediaTimeout:
                 assert elapsed <= _RTSP_FIRST_MEDIA_TIMEOUT * _TIMEOUT_MAX_FACTOR + 5, (
                     f"Timed out too slowly: {elapsed:.1f}s"
                 )
+            finally:
+                rtsp.stop()
+        finally:
+            r2h.stop()
+
+    @pytest.mark.slow
+    def test_punch_ack_is_not_first_media(self, r2h_binary):
+        """A ZTE server that only acknowledges the NAT punch has sent no media,
+        so the first-media timeout must still answer 503."""
+        r2h_port = find_free_port()
+        r2h = R2HProcess(r2h_binary, r2h_port, extra_args=["-v", "4", "-m", "100"], capture_log=True)
+        r2h.start()
+        try:
+            rtsp = MockRTSPServerZTE(send_media=False)
+            rtsp.start()
+            try:
+                t0 = time.monotonic()
+                status, _, _ = stream_get(
+                    "127.0.0.1",
+                    r2h_port,
+                    f"/rtsp/127.0.0.1:{rtsp.port}/stream",
+                    read_bytes=256,
+                    timeout=_RTSP_FIRST_MEDIA_TIMEOUT * _TIMEOUT_MAX_FACTOR,
+                )
+                elapsed = time.monotonic() - t0
+
+                # Without this the test would pass on a lost ack alone.
+                assert "Dropped 84-byte datagram" in r2h.read_log()
+                assert status == 503, f"Expected 503, got {status} after {elapsed:.1f}s"
+                assert elapsed >= _RTSP_FIRST_MEDIA_TIMEOUT * _TIMEOUT_MIN_FACTOR, (
+                    f"Timed out too quickly: {elapsed:.1f}s"
+                )
+            finally:
+                rtsp.stop()
+        finally:
+            r2h.stop()
+
+    @pytest.mark.slow
+    @pytest.mark.parametrize("encapsulate_rtp", [True, False], ids=["rtp", "bare-ts"])
+    def test_media_after_punch_ack_outlives_timeout(self, r2h_binary, encapsulate_rtp):
+        """Media that follows the punch ack must disarm the first-media timeout,
+        whether it arrives as RTP or as bare MPEG-TS."""
+        r2h_port = find_free_port()
+        r2h = R2HProcess(r2h_binary, r2h_port, extra_args=["-v", "4", "-m", "100"])
+        r2h.start()
+        try:
+            # At 1 ms per packet the stream lasts well past the timeout.
+            num_packets = (_RTSP_FIRST_MEDIA_TIMEOUT + 2) * 1000
+            rtsp = MockRTSPServerZTE(num_packets=num_packets, echo_probe_after=0, encapsulate_rtp=encapsulate_rtp)
+            rtsp.start()
+            try:
+                t0 = time.monotonic()
+                status, _, body = stream_get(
+                    "127.0.0.1",
+                    r2h_port,
+                    f"/rtsp/127.0.0.1:{rtsp.port}/stream",
+                    read_bytes=188 * num_packets,
+                    timeout=_STREAM_TIMEOUT,
+                )
+                elapsed = time.monotonic() - t0
+
+                assert status == 200, f"Expected 200, got {status}"
+                assert elapsed >= _RTSP_FIRST_MEDIA_TIMEOUT + 1.5, f"Stream cut short after {elapsed:.1f}s"
+                assert len(body) >= 188 * num_packets * 0.9, f"Only {len(body)} bytes relayed"
             finally:
                 rtsp.stop()
         finally:
